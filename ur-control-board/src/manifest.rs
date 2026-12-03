@@ -317,7 +317,7 @@ impl Manifest {
                 grace_s: v.grace_s,
             });
         }
-        m.expand_vars();
+        m.expand_vars()?;
         m.validate()?;
         Ok(m)
     }
@@ -363,15 +363,42 @@ impl Manifest {
             .collect()
     }
 
-    fn expand_vars(&mut self) {
-        let vars = self.vars.clone();
+    /// `vars` plus `slot.<id>` = the slot's active variant id, for `${...}` in launch commands and
+    /// map tools. Slot entries are read-only: they are not in `vars`, so not offered for editing.
+    pub fn expansion(&self) -> BTreeMap<String, String> {
+        let mut out = self.vars.clone();
+        for s in &self.slots {
+            out.insert(format!("slot.{}", s.id), s.active.clone());
+        }
+        out
+    }
+
+    fn expand_vars(&mut self) -> Result<(), String> {
+        let vars = self.expansion();
         for m in &mut self.modules {
             for a in &mut m.launch {
                 for (k, v) in &vars {
                     *a = a.replace(&format!("${{{k}}}"), v);
                 }
+                if let Some(i) = a.find("${slot.") {
+                    let name = a[i + 2..].split('}').next().unwrap_or_default();
+                    return Err(format!("module {:?}: unknown slot in ${{{name}}}", m.id));
+                }
             }
         }
+        for t in &self.map_tools {
+            for a in &t.command {
+                let mut rest = a.as_str();
+                while let Some(i) = rest.find("${slot.") {
+                    let name = rest[i + 2..].split('}').next().unwrap_or_default();
+                    if !vars.contains_key(name) {
+                        return Err(format!("map tool {:?}: unknown slot in ${{{name}}}", t.id));
+                    }
+                    rest = &rest[i + 2..];
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Overrides `vars` from `key=value` strings and expands again (used by the command line).
@@ -584,6 +611,31 @@ tunable_params:
         let watched: Vec<&str> = m.watched().iter().map(|t| t.topic.as_str()).collect();
         assert!(watched.contains(&"/scan") && !watched.contains(&"/cloud"), "point clouds are not watched by default");
         assert_eq!(m.tunable_params[0].ty, "float");
+    }
+
+    /// V2 with the gate's launch using the localization slot's active variant.
+    pub(crate) fn v2_slot_var() -> String {
+        let gate = "name: Gate\n    layer: control\n    launch: [sh, -c, \"sleep 60\"]";
+        assert!(V2.contains(gate));
+        V2.replace(gate, "name: Gate\n    layer: control\n    launch: [sh, -c, \"echo ${slot.localization}; sleep 60\"]")
+    }
+
+    #[test]
+    fn slot_choice_is_a_launch_variable() {
+        let m = Manifest::from_yaml(&v2_slot_var()).unwrap();
+        assert_eq!(m.module("gate").unwrap().launch[2], "echo slam; sleep 60");
+        assert!(!m.vars.contains_key("slot.localization"), "not an editable variable");
+        assert_eq!(m.expansion().get("slot.localization").map(String::as_str), Some("slam"));
+        let pf = m.rebuild(None, Some(("localization", "pf"))).unwrap();
+        assert_eq!(pf.module("gate").unwrap().launch[2], "echo pf; sleep 60");
+        // A typo is an error, not a literal "${slot.x}" handed to the launch.
+        let bad = v2_slot_var().replace("${slot.localization}", "${slot.lidar}");
+        assert!(Manifest::from_yaml(&bad).unwrap_err().contains("slot.lidar"));
+        let tool = format!(
+            "{}map_tools:\n  - {{id: t, name: T, command: [echo, \"${{slot.nope}}\"]}}\n",
+            V2
+        );
+        assert!(Manifest::from_yaml(&tool).unwrap_err().contains("slot.nope"));
     }
 
     #[test]

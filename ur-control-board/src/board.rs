@@ -252,7 +252,7 @@ impl Board {
         }
         let values = crate::tools::check_inputs(&t, inputs, m.maps_dir.as_deref())?;
         self.event("info", format!("{}: started {:?}", t.name, values));
-        let r = crate::tools::run(&t, &values, &m.vars, m.maps_dir.as_deref());
+        let r = crate::tools::run(&t, &values, &m.expansion(), m.maps_dir.as_deref());
         self.audit("tool", json!({"tool": id, "inputs": values, "ok": r["ok"]}));
         self.event(if r["ok"] == true { "info" } else { "warn" }, format!("{}: {}", t.name, if r["ok"] == true { "done" } else { "failed" }));
         Ok(r)
@@ -875,18 +875,33 @@ impl Board {
         if self.pending.lock().unwrap().contains_key(slot) {
             return Err(format!("{slot} is busy"));
         }
+        // Other modules whose launch uses `${slot.<slot>}` change with it.
+        let affected: Vec<String> = next
+            .modules
+            .iter()
+            .filter(|m| m.id != slot && cur.module(&m.id).is_some_and(|o| o.launch != m.launch))
+            .map(|m| m.id.clone())
+            .collect();
         let was_running = self.sup.view(slot).state == ProcState::Running;
         let from = s.active.clone();
         if was_running {
             self.sup.stop(slot)?;
         }
         *self.man.write().unwrap() = Arc::new(next);
-        self.audit("slot", json!({"slot": slot, "from": from, "to": variant, "restarted": was_running}));
         self.save_choices();
         if was_running {
             self.command(slot, "start", true, false)?;
         }
-        Ok(json!({"ok": true, "changed": true, "restarted": was_running}))
+        // Restarted so they do not keep running with the old variant's settings.
+        let mut restarted = Vec::new();
+        for id in &affected {
+            if self.sup.view(id).state == ProcState::Running {
+                self.command(id, "restart", false, false)?;
+                restarted.push(id.clone());
+            }
+        }
+        self.audit("slot", json!({"slot": slot, "from": from, "to": variant, "restarted": was_running, "affected": affected, "also_restarted": restarted}));
+        Ok(json!({"ok": true, "changed": true, "restarted": was_running, "affected": affected, "also_restarted": restarted}))
     }
 
     /// Changes manifest variables. Modules whose expanded launch command changes are listed as
@@ -1398,5 +1413,16 @@ mod choice_tests {
         assert_eq!(b2.manifest().vars.get("map").map(String::as_str), Some("hall"));
         assert_eq!(b2.manifest().slots[0].active, "pf");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn slot_change_lists_modules_using_the_slot_variable() {
+        let m = Manifest::from_yaml(&crate::manifest::tests::v2_slot_var()).unwrap();
+        let dir = std::env::temp_dir().join(format!("urpit-slotvar-{}", std::process::id()));
+        let b = Arc::new(Board::new(m, Arc::new(TopicTable::default()), String::new(), true, None, dir));
+        let r = b.select_slot("localization", "pf").unwrap();
+        assert_eq!(r["affected"], json!(["gate"]));
+        assert_eq!(r["also_restarted"], json!([]), "gate was not running");
+        assert_eq!(b.manifest().module("gate").unwrap().launch[2], "echo pf; sleep 60");
+        assert!(!b.lite()["vars"].as_object().unwrap().keys().any(|k| k.starts_with("slot.")));
     }
 }

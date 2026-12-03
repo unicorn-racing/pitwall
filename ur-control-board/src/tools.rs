@@ -16,7 +16,7 @@ pub struct MapTool {
     pub name: String,
     #[serde(default)]
     pub description: String,
-    /// argv; `${input}`, `${maps_dir}` and the manifest vars are substituted.
+    /// argv; `${input}`, `${maps_dir}`, the manifest vars and `${slot.<id>}` (active variant) are substituted.
     pub command: Vec<String>,
     #[serde(default)]
     pub inputs: Vec<ToolInput>,

@@ -41,6 +41,8 @@ board: racestack · built-in sim · SLAM localization
 mode: sim                       # sim | real: shown on the board in large letters
 motion_topic: /vesc/ackermann_cmd   # the command that moves the car
 vars: {map: f}                  # ${map} in launch commands; override with --var map=...
+                                # ${slot.<id>} = a slot's active variant id (read-only), e.g. ${slot.lidar2d} -> hokuyo;
+                                # choosing another variant restarts the running modules whose launch uses it
 layers:                         # columns, left to right
   - {id: low_level, name: Low-level}
   - {id: state,   name: State estimation}
